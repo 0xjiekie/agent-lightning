@@ -100,6 +100,12 @@ class LightningStoreStatistics(TypedDict, total=False):
     memory_capacity_bytes: int
     """Memory capacity of the store in bytes."""
 
+    # Cleanup-related statistics (InMemoryLightningStore only)
+    completed_rollouts_tracked: int
+    """Number of completed rollouts currently tracked for cleanup."""
+    max_completed_rollouts: int
+    """Maximum number of completed rollouts to retain before cleanup."""
+
 
 class LightningStore:
     """Contract for the persistent control-plane that coordinates training rollouts.

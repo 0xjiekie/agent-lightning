@@ -83,6 +83,9 @@ class InMemoryLightningStore(CollectionBasedLightningStore[InMemoryLightningColl
         tracker: The metrics tracker to use.
         scan_debounce_seconds: The debounce time for the scan for unhealthy rollouts.
             Set to 0 to disable debouncing.
+        max_completed_rollouts: Maximum number of completed rollouts to retain.
+            When exceeded, oldest completed rollouts are cleaned up automatically.
+            Set to 0 to disable automatic cleanup. Default is 10000.
     """
 
     def __init__(
@@ -94,9 +97,12 @@ class InMemoryLightningStore(CollectionBasedLightningStore[InMemoryLightningColl
         span_size_estimator: Callable[[Span], int] | None = None,
         tracker: MetricsBackend | None = None,
         scan_debounce_seconds: float = 10.0,
+        max_completed_rollouts: int = 10000,
     ):
         super().__init__(
-            collections=InMemoryLightningCollections(lock_type="thread" if thread_safe else "asyncio", tracker=tracker),
+            collections=InMemoryLightningCollections(
+                lock_type="thread" if thread_safe else "asyncio", tracker=tracker
+            ),
             tracker=tracker,
             scan_debounce_seconds=scan_debounce_seconds,
         )
@@ -106,6 +112,10 @@ class InMemoryLightningStore(CollectionBasedLightningStore[InMemoryLightningColl
         self._span_bytes_by_rollout: Dict[str, int] = Counter()
         self._total_span_bytes: int = 0
         self._evicted_rollout_span_sets: Set[str] = set()
+
+        # Cleanup configuration for preventing memory leaks during long training runs
+        self._max_completed_rollouts = max_completed_rollouts
+        self._completed_rollout_ids: List[str] = []  # Ordered list of completed rollout IDs (oldest first)
 
         self._memory_capacity_bytes = _detect_total_memory_bytes()
         if self._memory_capacity_bytes <= 0:
@@ -155,13 +165,60 @@ class InMemoryLightningStore(CollectionBasedLightningStore[InMemoryLightningColl
 
     async def statistics(self) -> LightningStoreStatistics:
         """Return the statistics of the store."""
+        base_stats = await super().statistics()
         return {
-            **(await super().statistics()),
+            **base_stats,
             "total_span_bytes": self._total_span_bytes,
+            "completed_rollouts_tracked": len(self._completed_rollout_ids),
+            "max_completed_rollouts": self._max_completed_rollouts,
             "eviction_threshold_bytes": self._eviction_threshold_bytes,
             "safe_threshold_bytes": self._safe_threshold_bytes,
             "memory_capacity_bytes": self._memory_capacity_bytes,
         }
+
+    @tracked("cleanup_completed_rollouts")
+    async def cleanup_completed_rollouts(self, keep_recent_n: int | None = None) -> int:
+        """Explicitly clean up old completed rollouts to free memory.
+
+        This method can be called manually to trigger cleanup, for example after
+        a training batch completes. The automatic cleanup (triggered by max_completed_rollouts)
+        handles most cases, but this method allows for explicit control.
+
+        Args:
+            keep_recent_n: Number of recent completed rollouts to keep.
+                If None, uses max_completed_rollouts. If 0, removes all completed rollouts.
+
+        Returns:
+            Number of rollouts cleaned up.
+        """
+        if keep_recent_n is None:
+            keep_recent_n = self._max_completed_rollouts
+
+        if keep_recent_n < 0:
+            keep_recent_n = 0
+
+        async with self.collections.atomic(
+            mode="rw", snapshot=self._read_snapshot, labels=["rollouts", "attempts", "spans"]
+        ) as collections:
+            excess_count = len(self._completed_rollout_ids) - keep_recent_n
+            if excess_count <= 0:
+                return 0
+
+            rollout_ids_to_remove = self._completed_rollout_ids[:excess_count]
+            self._completed_rollout_ids = self._completed_rollout_ids[excess_count:]
+
+            cleanup_count = 0
+            for rollout_id in rollout_ids_to_remove:
+                await self._cleanup_single_rollout(collections, rollout_id)
+                cleanup_count += 1
+
+            if cleanup_count > 0:
+                logger.info(
+                    f"Explicitly cleaned up {cleanup_count} completed rollouts. "
+                    f"Remaining completed: {len(self._completed_rollout_ids)}"
+                )
+
+            return cleanup_count
 
     @tracked("wait_for_rollout")
     async def wait_for_rollout(self, rollout_id: str, timeout: Optional[float] = None) -> Optional[Rollout]:
@@ -223,7 +280,10 @@ class InMemoryLightningStore(CollectionBasedLightningStore[InMemoryLightningColl
     ) -> None:
         """Update the running rollout ids set when the rollout updates."""
         await super()._post_update_rollout(rollouts, skip_enqueue=skip_enqueue)
-        async with self.collections.atomic(mode="rw", snapshot=self._read_snapshot, labels=["rollouts"]):
+        async with self.collections.atomic(
+            mode="rw", snapshot=self._read_snapshot, labels=["rollouts", "attempts", "spans"]
+        ) as collections:
+            newly_completed: List[str] = []
             for rollout, _ in rollouts:
                 if is_running(rollout):
                     self._running_rollout_ids.add(rollout.rollout_id)
@@ -233,6 +293,9 @@ class InMemoryLightningStore(CollectionBasedLightningStore[InMemoryLightningColl
                 if is_finished(rollout):
                     self._completion_events.setdefault(rollout.rollout_id, aiologic.Event())
                     self._completion_events[rollout.rollout_id].set()
+                    # Track completed rollouts for cleanup (avoid duplicates)
+                    if rollout.rollout_id not in self._completed_rollout_ids:
+                        newly_completed.append(rollout.rollout_id)
                 else:
                     self._completion_events.setdefault(rollout.rollout_id, aiologic.Event())
                 # Rollout status can never transition from finished to running (unlike attempt)
@@ -240,6 +303,13 @@ class InMemoryLightningStore(CollectionBasedLightningStore[InMemoryLightningColl
 
                 if rollout.rollout_id not in self._start_time_by_rollout:
                     self._start_time_by_rollout[rollout.rollout_id] = rollout.start_time
+
+            # Add newly completed rollouts to tracking list
+            self._completed_rollout_ids.extend(newly_completed)
+
+            # Trigger cleanup if we exceed the limit
+            if self._max_completed_rollouts > 0:
+                await self._maybe_cleanup_completed_rollouts(collections)
 
     @tracked("_unlocked_query_rollouts_by_rollout_ids")
     async def _unlocked_query_rollouts_by_rollout_ids(
@@ -249,11 +319,15 @@ class InMemoryLightningStore(CollectionBasedLightningStore[InMemoryLightningColl
         if len(rollout_ids) == 0:
             return []
 
-        rollouts = [await collections.rollouts.get({"rollout_id": {"exact": rollout_id}}) for rollout_id in rollout_ids]
+        rollouts = [
+            await collections.rollouts.get({"rollout_id": {"exact": rollout_id}}) for rollout_id in rollout_ids
+        ]
         return [rollout for rollout in rollouts if rollout is not None]
 
     @tracked("_unlocked_get_running_rollouts")
-    async def _unlocked_get_running_rollouts(self, collections: InMemoryLightningCollections) -> List[AttemptedRollout]:
+    async def _unlocked_get_running_rollouts(
+        self, collections: InMemoryLightningCollections
+    ) -> List[AttemptedRollout]:
         """Accelerated version of `_unlocked_get_running_rollouts` for in-memory store. Used for healthcheck."""
         async with self.collections.atomic(
             mode="r", snapshot=self._read_snapshot, labels=["rollouts", "attempts"]
@@ -335,6 +409,68 @@ class InMemoryLightningStore(CollectionBasedLightningStore[InMemoryLightningColl
             raise ValueError(f"{name} must be at least {minimum} bytes")
 
         return resolved
+
+    @tracked("_maybe_cleanup_completed_rollouts")
+    async def _maybe_cleanup_completed_rollouts(self, collections: InMemoryLightningCollections) -> int:
+        """Clean up old completed rollouts to prevent memory leaks during long training runs.
+
+        Removes the oldest completed rollouts when the count exceeds max_completed_rollouts,
+        keeping only the most recent ones. Also cleans up associated attempts, spans, and
+        internal tracking dictionaries.
+
+        Returns:
+            Number of rollouts cleaned up.
+        """
+        if self._max_completed_rollouts <= 0:
+            return 0
+
+        excess_count = len(self._completed_rollout_ids) - self._max_completed_rollouts
+        if excess_count <= 0:
+            return 0
+
+        # Remove oldest rollouts (they're at the front of the list)
+        rollout_ids_to_remove = self._completed_rollout_ids[:excess_count]
+        self._completed_rollout_ids = self._completed_rollout_ids[excess_count:]
+
+        cleanup_count = 0
+        for rollout_id in rollout_ids_to_remove:
+            await self._cleanup_single_rollout(collections, rollout_id)
+            cleanup_count += 1
+
+        if cleanup_count > 0:
+            logger.info(
+                f"Cleaned up {cleanup_count} old completed rollouts. "
+                f"Remaining completed: {len(self._completed_rollout_ids)}"
+            )
+
+        return cleanup_count
+
+    @tracked("_cleanup_single_rollout")
+    async def _cleanup_single_rollout(self, collections: InMemoryLightningCollections, rollout_id: str) -> None:
+        """Remove a single rollout and all its associated data from the store."""
+        # Clean up internal tracking dictionaries
+        self._start_time_by_rollout.pop(rollout_id, None)
+        self._completion_events.pop(rollout_id, None)
+        self._running_rollout_ids.discard(rollout_id)
+
+        # Evict spans for this rollout (updates _total_span_bytes and _span_bytes_by_rollout)
+        await self._evict_spans_for_rollout(collections, rollout_id)
+
+        # Delete attempts for this rollout
+        try:
+            attempts = await collections.attempts.query(filter={"rollout_id": {"exact": rollout_id}})
+            if attempts.items:
+                await collections.attempts.delete(attempts.items)
+        except Exception as e:
+            logger.debug(f"Failed to delete attempts for rollout {rollout_id}: {e}")
+
+        # Delete the rollout itself
+        try:
+            rollout = await collections.rollouts.get(filter={"rollout_id": {"exact": rollout_id}})
+            if rollout:
+                await collections.rollouts.delete([rollout])
+        except Exception as e:
+            logger.debug(f"Failed to delete rollout {rollout_id}: {e}")
 
     @tracked("_account_span_size")
     async def _account_span_size(self, span: Span) -> int:
